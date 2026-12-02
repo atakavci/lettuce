@@ -22,6 +22,7 @@ package io.lettuce.core;
 import static io.lettuce.core.ClientOptions.DEFAULT_JSON_PARSER;
 import static io.lettuce.core.protocol.CommandType.*;
 
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -35,10 +36,13 @@ import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.internal.LettuceAssert;
 import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.api.push.PushListener;
+import io.lettuce.core.api.push.PushMessage;
 import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.cluster.api.sync.RedisClusterCommands;
 import io.lettuce.core.codec.RedisCodec;
 import io.lettuce.core.codec.StringCodec;
+import io.lettuce.core.csc.CacheStore;
+import io.lettuce.core.csc.ClientSideCache;
 import io.lettuce.core.json.JsonParser;
 import io.lettuce.core.output.MultiOutput;
 import io.lettuce.core.output.StatusOutput;
@@ -71,6 +75,8 @@ public class StatefulRedisConnectionImpl<K, V> extends RedisChannelHandler<K, V>
     protected MultiOutput<K, V> multi;
 
     private RedisAuthenticationHandler<K, V> authHandler = RedisAuthenticationHandler.createDefaultAuthenticationHandler();
+
+    private volatile ClientSideCache<K, V> clientSideCache;
 
     /**
      * Initialize a new connection.
@@ -168,6 +174,54 @@ public class StatefulRedisConnectionImpl<K, V> extends RedisChannelHandler<K, V>
     @Override
     public boolean isMulti() {
         return multi != null;
+    }
+
+    @Override
+    public ClientSideCache<K, V> getClientSideCache() {
+        return clientSideCache;
+    }
+
+    /**
+     * Hand this connection the client-side cache it owns or shares. The connection listens for {@code invalidate} pushes on
+     * behalf of the cache and flushes it when the connection is lost. Internal use; called once, before the connection is used.
+     *
+     * @param store the cache, must not be {@code null}.
+     * @since 8.0
+     */
+    public void setCacheStore(CacheStore<K, V> store) {
+
+        LettuceAssert.notNull(store, "CacheStore must not be null");
+        LettuceAssert.assertState(this.clientSideCache == null, "CacheStore is already set");
+
+        this.clientSideCache = store;
+        this.pushHandler.addListener(message -> onInvalidationPush(store, message));
+    }
+
+    /**
+     * Apply an {@code invalidate} push to the cache: evict by each Redis key, or flush if the push names no keys.
+     */
+    private static void onInvalidationPush(CacheStore<?, ?> cache, PushMessage message) {
+
+        if (!"invalidate".equals(message.getType())) {
+            return;
+        }
+
+        List<Object> content = message.getContent();
+        Object keys = content.size() > 1 ? content.get(1) : null;
+
+        if (keys == null) {
+            // FLUSHALL/FLUSHDB on the server
+            cache.flush();
+            return;
+        }
+
+        if (keys instanceof Collection) {
+            for (Object key : (Collection<?>) keys) {
+                if (key instanceof ByteBuffer) {
+                    cache.evictByEncodedRedisKey((ByteBuffer) key);
+                }
+            }
+        }
     }
 
     @Override
@@ -342,6 +396,13 @@ public class StatefulRedisConnectionImpl<K, V> extends RedisChannelHandler<K, V>
 
     @Override
     public void deactivated() {
+
+        ClientSideCache<K, V> cache = this.clientSideCache;
+        if (cache != null) {
+            // the tracking stream that validated the entries ended with the physical connection
+            cache.flush();
+        }
+
         authHandler.unsubscribe();
         super.deactivated();
     }

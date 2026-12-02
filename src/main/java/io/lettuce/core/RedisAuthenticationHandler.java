@@ -8,6 +8,7 @@ package io.lettuce.core;
 
 import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.codec.RedisCodec;
+import io.lettuce.core.csc.CachingChannelWriter;
 import io.lettuce.core.event.connection.ReauthenticationEvent;
 import io.lettuce.core.event.connection.ReauthenticationFailedEvent;
 import io.lettuce.core.internal.LettuceAssert;
@@ -341,6 +342,11 @@ public class RedisAuthenticationHandler<K, V> {
     private String getEpid() {
         RedisChannelWriter writer = connection.getChannelWriter();
         while (!(writer instanceof Endpoint)) {
+
+            if (writer instanceof CachingChannelWriter) {
+                writer = ((CachingChannelWriter) writer).getDelegate();
+                continue;
+            }
 
             if (writer instanceof CommandListenerWriter) {
                 writer = ((CommandListenerWriter) writer).getDelegate();

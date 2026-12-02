@@ -26,11 +26,13 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import io.lettuce.core.MaintNotificationsConfig.EndpointTypeSource;
 import io.lettuce.core.codec.StringCodec;
+import io.lettuce.core.csc.CachingMode;
 import io.lettuce.core.internal.ExceptionFactory;
 import io.lettuce.core.internal.Futures;
 import io.lettuce.core.internal.LettuceAssert;
@@ -41,6 +43,7 @@ import io.lettuce.core.protocol.Command;
 import io.lettuce.core.protocol.CommandArgs;
 import io.lettuce.core.protocol.ConnectionInitializer;
 import io.lettuce.core.protocol.ProtocolVersion;
+import io.lettuce.core.protocol.WireAware;
 import io.netty.channel.Channel;
 import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
@@ -72,6 +75,10 @@ class RedisHandshake implements ConnectionInitializer {
 
     private final EndpointTypeSource endpointTypeSource;
 
+    private final AtomicBoolean trackingNotArmedLogged = new AtomicBoolean();
+
+    private volatile CachingMode clientTrackingMode;
+
     RedisHandshake(ProtocolVersion requestedProtocolVersion, boolean pingOnConnect, ConnectionState connectionState,
             EndpointTypeSource endpointTypeSource) {
 
@@ -86,6 +93,15 @@ class RedisHandshake implements ConnectionInitializer {
      */
     public ProtocolVersion getRequestedProtocolVersion() {
         return requestedProtocolVersion;
+    }
+
+    /**
+     * Configure the client-side caching tracking mode to arm on every physical connection this handshake initializes.
+     *
+     * @param clientTrackingMode the wanted tracking mode, {@code null} to leave tracking off.
+     */
+    void setClientTrackingMode(CachingMode clientTrackingMode) {
+        this.clientTrackingMode = clientTrackingMode;
     }
 
     /**
@@ -116,6 +132,8 @@ class RedisHandshake implements ConnectionInitializer {
                 // post-handshake commands, whose execution failures would cause the connection to be considered
                 // unsuccessfully established
                 .thenCompose(ignore -> applyPostHandshake(channel))
+                // arms client-side caching; a refusal leaves the connection usable and unarmed, it never fails the connect
+                .thenCompose(ignore -> enableClientTracking(channel))
                 // post-handshake commands, executed in a 'fire and forget' manner, to avoid having to react to different
                 // implementations or versions of the server runtime, and whose execution result (whether a success or a
                 // failure ) should not alter the outcome of the connection attempt
@@ -287,6 +305,60 @@ class RedisHandshake implements ConnectionInitializer {
         }
 
         return dispatch(channel, postHandshake);
+    }
+
+    /**
+     * Arm the client-side caching tracking mode on this physical connection. The mode is recorded on the channel only once the
+     * server accepted {@code CLIENT TRACKING}; that record is the <em>armed mode</em> the wire layer trusts. RESP2 or a refused
+     * command leave the connection unarmed and usable.
+     *
+     * @param channel the channel to arm.
+     * @return a stage that always completes normally.
+     */
+    private CompletionStage<Void> enableClientTracking(Channel channel) {
+
+        CachingMode mode = this.clientTrackingMode;
+
+        if (mode == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        if (getNegotiatedProtocolVersion() != ProtocolVersion.RESP3) {
+            logTrackingNotArmed("RESP3 is required but " + getNegotiatedProtocolVersion() + " was negotiated", null);
+            return CompletableFuture.completedFuture(null);
+        }
+
+        TrackingArgs trackingArgs = TrackingArgs.Builder.enabled();
+
+        if (mode == CachingMode.OPTIN) {
+            trackingArgs.optin();
+        } else if (mode == CachingMode.OPTOUT) {
+            trackingArgs.optout();
+        }
+
+        AsyncCommand<String, String, String> tracking = dispatch(channel, this.commandBuilder.clientTracking(trackingArgs));
+
+        return tracking.handle((ok, error) -> {
+
+            if (error != null) {
+                logTrackingNotArmed("the server refused CLIENT TRACKING", error);
+            } else {
+                channel.attr(CachingMode.ARMED_MODE_KEY).set(mode);
+                // cached reads take part in their own wire handling, on armed connections only
+                channel.attr(WireAware.ENABLED_KEY).set(Boolean.TRUE);
+            }
+
+            return null;
+        });
+    }
+
+    private void logTrackingNotArmed(String reason, Throwable cause) {
+
+        if (trackingNotArmedLogged.compareAndSet(false, true)) {
+            LOG.warn("Client-side caching is off for this connection: " + reason, cause);
+        } else if (LOG.isDebugEnabled()) {
+            LOG.debug("Client-side caching is off for this connection: " + reason, cause);
+        }
     }
 
     private String movingEndpointType(Channel channel, ConnectionState state, EndpointTypeSource endpointTypeSource) {

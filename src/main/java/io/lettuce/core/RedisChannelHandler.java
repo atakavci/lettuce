@@ -17,6 +17,7 @@ import io.lettuce.core.internal.Store;
 import io.lettuce.core.protocol.CommandExpiryWriter;
 import io.lettuce.core.protocol.CommandWrapper;
 import io.lettuce.core.protocol.ConnectionFacade;
+import io.lettuce.core.csc.CachingChannelWriter;
 import io.lettuce.core.protocol.RedisCommand;
 import io.lettuce.core.protocol.TracedCommand;
 import io.lettuce.core.resource.ClientResources;
@@ -123,8 +124,12 @@ public abstract class RedisChannelHandler<K, V> implements Closeable, Connection
         this.timeout = timeout;
 
         RedisChannelWriter writer = channelWriter;
+        if (writer instanceof CachingChannelWriter) {
+            writer = ((CachingChannelWriter) writer).getDelegate();
+        }
+
         if (writer instanceof CommandListenerWriter) {
-            writer = ((CommandListenerWriter) channelWriter).getDelegate();
+            writer = ((CommandListenerWriter) writer).getDelegate();
         }
 
         if (writer instanceof CommandExpiryWriter) {

@@ -7,6 +7,7 @@ import java.util.concurrent.CompletableFuture;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisConnectionStateListener;
 import io.lettuce.core.codec.RedisCodec;
+import io.lettuce.core.csc.ClientSideCache;
 import io.lettuce.core.protocol.RedisCommand;
 import io.lettuce.core.resource.ClientResources;
 
@@ -122,5 +123,15 @@ public interface StatefulConnection<K, V> extends AutoCloseable, AsyncCloseable 
      * @return the {@link RedisCodec} used by this connection.
      */
     RedisCodec<K, V> getCodec();
+
+    /**
+     * Returns the client-side cache this connection owns or shares.
+     *
+     * @return the {@link ClientSideCache}, or {@code null} if client-side caching is not enabled for this connection.
+     * @since 8.0
+     */
+    default ClientSideCache<K, V> getClientSideCache() {
+        return null;
+    }
 
 }

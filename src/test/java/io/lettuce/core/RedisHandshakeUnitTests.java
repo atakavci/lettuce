@@ -18,9 +18,11 @@ import org.junit.jupiter.api.Test;
 
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import io.lettuce.core.csc.CachingMode;
 import io.lettuce.core.output.CommandOutput;
 import io.lettuce.core.protocol.AsyncCommand;
 import io.lettuce.core.protocol.ProtocolVersion;
+import io.lettuce.core.protocol.WireAware;
 import io.netty.channel.embedded.EmbeddedChannel;
 
 /**
@@ -479,6 +481,72 @@ class RedisHandshakeUnitTests {
 
         // The error should be swallowed and the handshake should still complete successfully
         assertThat(handshakeInit.toCompletableFuture().isCompletedExceptionally()).isFalse();
+    }
+
+    @Test
+    void acceptedClientTrackingArmsTheChannelAndEnablesWireAwareCommands() {
+
+        EmbeddedChannel channel = new EmbeddedChannel(true, false);
+
+        AsyncCommand<?, ?, ?> tracking = handshakeUpToClientTracking(channel, CachingMode.OPTIN);
+
+        assertThat(tracking.getArgs().toCommandString()).isEqualTo("TRACKING ON OPTIN");
+        assertThat(channel.hasAttr(CachingMode.ARMED_MODE_KEY)).isFalse();
+        assertThat(channel.hasAttr(WireAware.ENABLED_KEY)).isFalse();
+
+        tracking.complete();
+
+        assertThat(channel.attr(CachingMode.ARMED_MODE_KEY).get()).isEqualTo(CachingMode.OPTIN);
+        assertThat(channel.attr(WireAware.ENABLED_KEY).get()).isTrue();
+    }
+
+    @Test
+    void refusedClientTrackingLeavesTheChannelUnarmedAndWireAwareCommandsOff() {
+
+        EmbeddedChannel channel = new EmbeddedChannel(true, false);
+
+        AsyncCommand<?, ?, ?> tracking = handshakeUpToClientTracking(channel, CachingMode.PLAIN);
+
+        tracking.getOutput().setError(ERR_UNKNOWN_COMMAND);
+        tracking.completeExceptionally(new RedisException(ERR_UNKNOWN_COMMAND));
+
+        assertThat(channel.hasAttr(CachingMode.ARMED_MODE_KEY)).isFalse();
+        assertThat(channel.hasAttr(WireAware.ENABLED_KEY)).isFalse();
+    }
+
+    @Test
+    void resp2SendsNoClientTrackingAndLeavesWireAwareCommandsOff() {
+
+        EmbeddedChannel channel = new EmbeddedChannel(true, false);
+
+        ConnectionState state = new ConnectionState();
+        state.setCredentialsProvider(new StaticCredentialsProvider(null, null));
+        RedisHandshake handshake = new RedisHandshake(ProtocolVersion.RESP2, false, state, null);
+        handshake.setClientTrackingMode(CachingMode.PLAIN);
+        handshake.initialize(channel);
+
+        // nothing is written: no credentials, and tracking needs RESP3
+        assertThat((Object) channel.readOutbound()).isNull();
+        assertThat(channel.hasAttr(CachingMode.ARMED_MODE_KEY)).isFalse();
+        assertThat(channel.hasAttr(WireAware.ENABLED_KEY)).isFalse();
+    }
+
+    /**
+     * Run a RESP3 handshake up to the point where {@code CLIENT TRACKING} is written.
+     */
+    private static AsyncCommand<?, ?, ?> handshakeUpToClientTracking(EmbeddedChannel channel, CachingMode mode) {
+
+        ConnectionState state = new ConnectionState();
+        state.setCredentialsProvider(new StaticCredentialsProvider(null, null));
+        RedisHandshake handshake = new RedisHandshake(ProtocolVersion.RESP3, false, state, null);
+        handshake.setClientTrackingMode(mode);
+        handshake.initialize(channel);
+
+        AsyncCommand<String, String, Map<String, String>> hello = channel.readOutbound();
+        helloResponse(hello.getOutput());
+        hello.complete();
+
+        return channel.readOutbound();
     }
 
     /**
