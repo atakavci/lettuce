@@ -455,7 +455,7 @@ public class CommandArgs<K, V> {
 
     static class ProtocolKeywordArgument extends BytesArgument {
 
-        private final ProtocolKeyword protocolKeyword;
+        final ProtocolKeyword protocolKeyword;
 
         private ProtocolKeywordArgument(ProtocolKeyword protocolKeyword) {
             super(protocolKeyword.getBytes());

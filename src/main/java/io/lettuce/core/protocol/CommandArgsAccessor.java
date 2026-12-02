@@ -5,12 +5,14 @@ import java.util.ArrayList;
 import java.util.List;
 
 import io.lettuce.core.protocol.CommandArgs.CharArrayArgument;
+import io.lettuce.core.protocol.CommandArgs.KeyArgument;
+import io.lettuce.core.protocol.CommandArgs.ProtocolKeywordArgument;
 import io.lettuce.core.protocol.CommandArgs.SingularArgument;
 import io.lettuce.core.protocol.CommandArgs.StringArgument;
 
 /**
- * Accessor for first encoded key, first string and first {@link Long integer} argument of {@link CommandArgs}. This class is
- * part of the internal API and may change without further notice.
+ * Accessor for first encoded key, first string, first {@link Long integer}, first keyword and key arguments of
+ * {@link CommandArgs}. This class is part of the internal API and may change without further notice.
  *
  * @author Mark Paluch
  * @since 4.4
@@ -137,6 +139,68 @@ public class CommandArgsAccessor {
         }
 
         return null;
+    }
+
+    /**
+     * Get the first argument if it is a keyword.
+     *
+     * @param commandArgs must not be null.
+     * @return the first argument if it is a {@link CommandKeyword} or {@link CommandType}, {@code null} otherwise.
+     * @since 8.0
+     */
+    public static <K, V> ProtocolKeyword getFirstKeyword(CommandArgs<K, V> commandArgs) {
+
+        if (commandArgs.singularArguments.isEmpty()) {
+            return null;
+        }
+
+        SingularArgument first = commandArgs.singularArguments.get(0);
+        return first instanceof ProtocolKeywordArgument ? ((ProtocolKeywordArgument) first).protocolKeyword : null;
+    }
+
+    /**
+     * Get all key arguments in the order they were added.
+     *
+     * @param commandArgs must not be null.
+     * @return the key arguments, empty if there are none.
+     * @since 8.0
+     */
+    @SuppressWarnings("unchecked")
+    public static <K, V> List<K> getKeys(CommandArgs<K, V> commandArgs) {
+
+        List<K> keys = new ArrayList<>(2);
+
+        for (SingularArgument singularArgument : commandArgs.singularArguments) {
+
+            if (singularArgument instanceof KeyArgument) {
+                keys.add(((KeyArgument<K, V>) singularArgument).key);
+            }
+        }
+
+        return keys;
+    }
+
+    /**
+     * Get all key arguments in their byte-encoded representation, in the order they were added.
+     *
+     * @param commandArgs must not be null.
+     * @return the byte-encoded key arguments, empty if there are none.
+     * @since 8.0
+     */
+    @SuppressWarnings("unchecked")
+    public static <K, V> List<ByteBuffer> encodeKeys(CommandArgs<K, V> commandArgs) {
+
+        List<ByteBuffer> keys = new ArrayList<>(2);
+
+        for (SingularArgument singularArgument : commandArgs.singularArguments) {
+
+            if (singularArgument instanceof KeyArgument) {
+                KeyArgument<K, V> keyArgument = (KeyArgument<K, V>) singularArgument;
+                keys.add(keyArgument.codec.encodeKey(keyArgument.key));
+            }
+        }
+
+        return keys;
     }
 
 }

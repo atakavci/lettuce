@@ -29,6 +29,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import io.lettuce.core.internal.LettuceAssert;
+import io.lettuce.core.csc.ClientSideCachingOptions;
 import io.lettuce.core.json.JsonParser;
 import io.lettuce.core.json.RedisJsonException;
 import io.lettuce.core.protocol.DecodeBufferPolicies;
@@ -132,6 +133,8 @@ public class ClientOptions implements Serializable {
 
     private final boolean useHashIndexedQueue;
 
+    private final ClientSideCachingOptions clientSideCaching;
+
     protected ClientOptions(Builder builder) {
         this.autoReconnect = builder.autoReconnect;
         this.maintNotificationsConfig = builder.maintNotificationsConfig;
@@ -151,6 +154,7 @@ public class ClientOptions implements Serializable {
         this.suspendReconnectOnProtocolFailure = builder.suspendReconnectOnProtocolFailure;
         this.timeoutOptions = builder.timeoutOptions;
         this.useHashIndexedQueue = builder.useHashIndexedQueue;
+        this.clientSideCaching = builder.clientSideCaching;
     }
 
     protected ClientOptions(ClientOptions original) {
@@ -172,6 +176,7 @@ public class ClientOptions implements Serializable {
         this.suspendReconnectOnProtocolFailure = original.isSuspendReconnectOnProtocolFailure();
         this.timeoutOptions = original.getTimeoutOptions();
         this.useHashIndexedQueue = original.isUseHashIndexedQueue();
+        this.clientSideCaching = original.getClientSideCaching();
     }
 
     /**
@@ -243,7 +248,24 @@ public class ClientOptions implements Serializable {
 
         private boolean useHashIndexedQueue = DEFAULT_USE_HASH_INDEX_QUEUE;
 
+        private ClientSideCachingOptions clientSideCaching = ClientSideCachingOptions.disabled();
+
         protected Builder() {
+        }
+
+        /**
+         * Configure client-side caching. Defaults to {@link ClientSideCachingOptions#disabled()}. Caching requires RESP3; a
+         * connection that negotiates RESP2 stays usable with caching off.
+         *
+         * @param clientSideCaching the caching options, must not be {@code null}.
+         * @return {@code this}
+         * @since 8.0
+         */
+        public Builder clientSideCaching(ClientSideCachingOptions clientSideCaching) {
+
+            LettuceAssert.notNull(clientSideCaching, "ClientSideCachingOptions must not be null");
+            this.clientSideCaching = clientSideCaching;
+            return this;
         }
 
         /**
@@ -539,7 +561,8 @@ public class ClientOptions implements Serializable {
                 .pingBeforeActivateConnection(isPingBeforeActivateConnection()).protocolVersion(getConfiguredProtocolVersion())
                 .requestQueueSize(getRequestQueueSize()).scriptCharset(getScriptCharset()).jsonParser(getJsonParser())
                 .socketOptions(getSocketOptions()).sslOptions(getSslOptions())
-                .suspendReconnectOnProtocolFailure(isSuspendReconnectOnProtocolFailure()).timeoutOptions(getTimeoutOptions());
+                .suspendReconnectOnProtocolFailure(isSuspendReconnectOnProtocolFailure()).timeoutOptions(getTimeoutOptions())
+                .clientSideCaching(getClientSideCaching());
 
         return builder;
     }
@@ -720,6 +743,16 @@ public class ClientOptions implements Serializable {
      */
     public Charset getScriptCharset() {
         return scriptCharset;
+    }
+
+    /**
+     * Returns the client-side caching options.
+     *
+     * @return the {@link ClientSideCachingOptions}, never {@code null}.
+     * @since 8.0
+     */
+    public ClientSideCachingOptions getClientSideCaching() {
+        return clientSideCaching;
     }
 
     /**

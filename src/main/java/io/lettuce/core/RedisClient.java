@@ -38,6 +38,10 @@ import io.lettuce.core.annotations.Experimental;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.RedisCodec;
 import io.lettuce.core.codec.StringCodec;
+import io.lettuce.core.csc.CacheStoreFactory;
+import io.lettuce.core.csc.CacheStore;
+import io.lettuce.core.csc.CachingChannelWriter;
+import io.lettuce.core.csc.ClientSideCachingOptions;
 import io.lettuce.core.internal.ExceptionFactory;
 import io.lettuce.core.internal.Exceptions;
 import io.lettuce.core.internal.Futures;
@@ -286,9 +290,25 @@ public class RedisClient extends AbstractRedisClient {
             writer = new CommandListenerWriter(writer, getCommandListeners());
         }
 
+        ClientOptions clientOptions = getOptions();
+        ClientSideCachingOptions cachingOptions = clientOptions.getClientSideCaching();
+        CacheStore<K, V> cacheStore = null;
+        CachingChannelWriter cachingWriter = null;
+
+        if (cachingOptions.isEnabled()) {
+            // the outermost connection creates its one store; the caching writer is the outermost writer
+            cacheStore = CacheStoreFactory.create(cachingOptions, codec);
+            cachingWriter = new CachingChannelWriter(writer, cacheStore, cachingOptions);
+            writer = cachingWriter;
+        }
+
         StatefulRedisConnectionImpl<K, V> connection = newStatefulRedisConnection(writer, endpoint, codec, timeout);
 
-        ClientOptions clientOptions = getOptions();
+        if (cachingWriter != null) {
+            connection.setCacheStore(cacheStore);
+            cachingWriter.setDatabaseSupplier(() -> connection.getConnectionState().getDb());
+        }
+
         ConnectionFuture<StatefulRedisConnection<K, V>> future = connectStatefulAsync(connection, endpoint, redisURI,
                 () -> new CommandHandler(clientOptions, getResources(), endpoint), false);
 
@@ -326,7 +346,13 @@ public class RedisClient extends AbstractRedisClient {
         connectionBuilder.commandHandler(commandHandlerSupplier).endpoint(endpoint);
 
         connectionBuilder(getSocketAddressSupplier(redisURI), connectionBuilder, connection.getConnectionEvents(), redisURI);
-        connectionBuilder.connectionInitializer(createHandshake(state));
+
+        RedisHandshake handshake = createHandshake(state);
+        if (connection.getClientSideCache() != null) {
+            // only a connection that has a cache arms tracking; the handshake records what the server accepted
+            handshake.setClientTrackingMode(getOptions().getClientSideCaching().getMode());
+        }
+        connectionBuilder.connectionInitializer(handshake);
 
         ConnectionFuture<RedisChannelHandler<K, V>> future = initializeChannelAsync(connectionBuilder);
 

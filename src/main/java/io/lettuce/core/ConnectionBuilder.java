@@ -27,6 +27,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import io.lettuce.core.csc.CachingChannelWriter;
 import io.lettuce.core.protocol.MaintenanceAwareComponent;
 import io.lettuce.core.protocol.MaintenanceAwareConnectionWatchdog;
 import io.lettuce.core.internal.LettuceAssert;
@@ -156,8 +157,14 @@ public class ConnectionBuilder {
                     clientResources.reconnectDelay(), clientOptions, bootstrap, clientResources.timer(),
                     clientResources.eventExecutorGroup(), socketAddressSupplier, reconnectionListener,
                     clientResources.eventBus(), endpoint);
-            if (connection.getChannelWriter() instanceof MaintenanceAwareComponent) {
-                maintenanceAwareWatchdog.setMaintenanceEventListener((MaintenanceAwareComponent) connection.getChannelWriter());
+            RedisChannelWriter channelWriter = connection.getChannelWriter();
+            if (channelWriter instanceof CachingChannelWriter) {
+                // the caching writer is outermost and transparent for everything but the cache
+                channelWriter = ((CachingChannelWriter) channelWriter).getDelegate();
+            }
+
+            if (channelWriter instanceof MaintenanceAwareComponent) {
+                maintenanceAwareWatchdog.setMaintenanceEventListener((MaintenanceAwareComponent) channelWriter);
             }
             watchdog = maintenanceAwareWatchdog;
         } else {

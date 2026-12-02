@@ -116,6 +116,9 @@ public class CommandHandler extends ChannelDuplexHandler implements HasQueuedCom
 
     private final boolean boundedQueues;
 
+    // read from the channel once it is active, see WireAware.ENABLED_KEY; confined to the event loop
+    private boolean wireAwareCommands;
+
     private final BackpressureSource backpressureSource = new BackpressureSource();
 
     private RedisStateMachine rsm;
@@ -187,7 +190,13 @@ public class CommandHandler extends ChannelDuplexHandler implements HasQueuedCom
 
     @Override
     public Collection<RedisCommand<?, ?, ?>> drainQueue() {
-        return drainCommands(stack);
+
+        List<RedisCommand<?, ?, ?>> drained = drainCommands(stack);
+
+        // a write-ahead command is never re-queued on its own; the command it belongs to is asked again when it is rewritten
+        drained.removeIf(command -> command instanceof WriteAhead);
+
+        return drained;
     }
 
     protected LifecycleState getState() {
@@ -326,6 +335,10 @@ public class CommandHandler extends ChannelDuplexHandler implements HasQueuedCom
 
         setState(LifecycleState.CONNECTED);
 
+        // the handshake is complete: the channel now says whether it was made ready for wire-aware commands
+        wireAwareCommands = ctx.channel().hasAttr(WireAware.ENABLED_KEY)
+                && Boolean.TRUE.equals(ctx.channel().attr(WireAware.ENABLED_KEY).get());
+
         tracedEndpoint = clientResources.tracing().createEndpoint(ctx.channel().remoteAddress());
 
         endpoint.notifyChannelActive(ctx.channel());
@@ -428,11 +441,67 @@ public class CommandHandler extends ChannelDuplexHandler implements HasQueuedCom
             return;
         }
 
+        RedisCommand<?, ?, ?> writeAhead = wireAwareCommands ? beforeWrite(ctx, command) : null;
+
+        if (writeAhead != null) {
+
+            // both go out in one write, so no other command can come between them
+            addToStack(writeAhead, command, promise);
+            attachTracing(ctx, command);
+
+            List<RedisCommand<?, ?, ?>> pair = new ArrayList<>(2);
+            pair.add(writeAhead);
+            pair.add(command);
+
+            ctx.write(pair, promise);
+            return;
+        }
+
         addToStack(command, promise);
 
         attachTracing(ctx, command);
 
         ctx.write(command, promise);
+    }
+
+    /**
+     * Ask a {@link WireAware} command about this write attempt. Every physical write passes here, retries and replays included.
+     *
+     * @param ctx the channel context.
+     * @param command the command about to be written.
+     * @return the command to write directly ahead of {@code command}, or {@code null} if the command goes alone.
+     */
+    private RedisCommand<?, ?, ?> beforeWrite(ChannelHandlerContext ctx, RedisCommand<?, ?, ?> command) {
+
+        WireAware wireAware = CommandWrapper.unwrap(command, WireAware.class);
+
+        if (wireAware == null) {
+            return null;
+        }
+
+        RedisCommand<?, ?, ?> writeAhead = wireAware.beforeWrite(ctx.channel());
+
+        return writeAhead == null ? null : WriteAhead.of(writeAhead);
+    }
+
+    /**
+     * Add a write-ahead command and the command it belongs to to the stack, in this order. The handler consumes the reply to
+     * the write-ahead command; it is exempt from queue-size validation, latency metrics and tracing.
+     */
+    private void addToStack(RedisCommand<?, ?, ?> writeAhead, RedisCommand<?, ?, ?> command, ChannelPromise promise) {
+
+        stack.add(writeAhead);
+
+        try {
+            addToStack(command, promise);
+        } catch (RuntimeException e) {
+            stack.remove(writeAhead);
+            throw e;
+        }
+
+        if (!promise.isVoid()) {
+            promise.addListener(AddToStack.newInstance(stack, writeAhead));
+        }
     }
 
     private void writeBatch(ChannelHandlerContext ctx, Collection<RedisCommand<?, ?, ?>> batch, ChannelPromise promise) {
@@ -459,13 +528,37 @@ public class CommandHandler extends ChannelDuplexHandler implements HasQueuedCom
             throw e;
         }
 
-        for (RedisCommand<?, ?, ?> command : deduplicated) {
-            attachTracing(ctx, command);
-            addToStack(command, promise);
+        Collection<RedisCommand<?, ?, ?>> toWrite = deduplicated;
+
+        if (wireAwareCommands) {
+
+            // each wire-aware command is asked for this write attempt; its write-ahead command goes right ahead of it
+            toWrite = new ArrayList<>(deduplicated.size() + 2);
+
+            for (RedisCommand<?, ?, ?> command : deduplicated) {
+
+                RedisCommand<?, ?, ?> writeAhead = beforeWrite(ctx, command);
+                attachTracing(ctx, command);
+
+                if (writeAhead != null) {
+                    addToStack(writeAhead, command, promise);
+                    toWrite.add(writeAhead);
+                } else {
+                    addToStack(command, promise);
+                }
+
+                toWrite.add(command);
+            }
+        } else {
+
+            for (RedisCommand<?, ?, ?> command : deduplicated) {
+                attachTracing(ctx, command);
+                addToStack(command, promise);
+            }
         }
 
-        if (!deduplicated.isEmpty()) {
-            ctx.write(deduplicated, promise);
+        if (!toWrite.isEmpty()) {
+            ctx.write(toWrite, promise);
         } else {
             promise.trySuccess();
         }
@@ -816,7 +909,17 @@ public class CommandHandler extends ChannelDuplexHandler implements HasQueuedCom
 
     private boolean decode0(ChannelHandlerContext ctx, ByteBuf buffer, RedisCommand<?, ?, ?> command) {
 
-        if (!decode(buffer, command, getCommandOutput(command))) {
+        WireAware wireAware = wireAwareCommands ? CommandWrapper.unwrap(command, WireAware.class) : null;
+        int decodeStart = buffer.readerIndex();
+
+        boolean decoded = decode(buffer, command, getCommandOutput(command));
+
+        if (wireAware != null && buffer.readerIndex() > decodeStart) {
+            // hand over the raw bytes this step consumed; a reply may arrive in several steps
+            wireAware.onReplyBytes(buffer, decodeStart, buffer.readerIndex() - decodeStart);
+        }
+
+        if (!decoded) {
 
             if (command instanceof DemandAware.Sink) {
 
@@ -1034,6 +1137,22 @@ public class CommandHandler extends ChannelDuplexHandler implements HasQueuedCom
 
     enum EnableAutoRead {
         INSTANCE
+    }
+
+    /**
+     * Marks a command that a {@link WireAware} command asked to be written directly ahead of itself. The handler recognizes
+     * such commands on its stack by this type.
+     */
+    static class WriteAhead<K, V, T> extends CommandWrapper<K, V, T> {
+
+        private WriteAhead(RedisCommand<K, V, T> command) {
+            super(command);
+        }
+
+        static <K, V, T> WriteAhead<K, V, T> of(RedisCommand<K, V, T> command) {
+            return new WriteAhead<>(command);
+        }
+
     }
 
     /**
