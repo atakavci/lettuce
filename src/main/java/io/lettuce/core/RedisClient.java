@@ -38,8 +38,7 @@ import io.lettuce.core.annotations.Experimental;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.RedisCodec;
 import io.lettuce.core.codec.StringCodec;
-import io.lettuce.core.csc.CacheStoreFactory;
-import io.lettuce.core.csc.CacheStore;
+import io.lettuce.core.csc.AbstractCache;
 import io.lettuce.core.csc.CachingChannelWriter;
 import io.lettuce.core.csc.ClientSideCachingOptions;
 import io.lettuce.core.internal.ExceptionFactory;
@@ -292,20 +291,21 @@ public class RedisClient extends AbstractRedisClient {
 
         ClientOptions clientOptions = getOptions();
         ClientSideCachingOptions cachingOptions = clientOptions.getClientSideCaching();
-        CacheStore<K, V> cacheStore = null;
         CachingChannelWriter cachingWriter = null;
+        AbstractCache<K> cache = null;
 
         if (cachingOptions.isEnabled()) {
-            // the outermost connection creates its one store; the caching writer is the outermost writer
-            cacheStore = CacheStoreFactory.create(cachingOptions, codec);
-            cachingWriter = new CachingChannelWriter(writer, cacheStore, cachingOptions);
+            // the outermost connection creates its one cache; the caching writer is the outermost writer
+            cache = cachingOptions.getCacheFactory().create(cachingOptions, codec);
+            LettuceAssert.notNull(cache, "Cache must not be null");
+            cachingWriter = new CachingChannelWriter(writer, cache, cachingOptions);
             writer = cachingWriter;
         }
 
         StatefulRedisConnectionImpl<K, V> connection = newStatefulRedisConnection(writer, endpoint, codec, timeout);
 
         if (cachingWriter != null) {
-            connection.setCacheStore(cacheStore);
+            connection.setCache(cache);
             cachingWriter.setDatabaseSupplier(() -> connection.getConnectionState().getDb());
         }
 

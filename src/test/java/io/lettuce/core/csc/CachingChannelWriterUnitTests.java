@@ -248,7 +248,7 @@ class CachingChannelWriterUnitTests {
     private CachingChannelWriter writer(CachingMode mode, CachingIntent intent) {
 
         ClientSideCachingOptions options = ClientSideCachingOptions.builder().enabled(true).mode(mode).intent(intent).build();
-        return new CachingChannelWriter(delegate, CacheStoreImpl.create(options, StringCodec.UTF8), options);
+        return new CachingChannelWriter(delegate, options.getCacheFactory().create(options, StringCodec.UTF8), options);
     }
 
     private static AsyncCommand<String, String, String> get() {

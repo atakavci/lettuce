@@ -58,7 +58,7 @@ class CachingCommandUnitTests {
         receive(caching, REPLY);
 
         assertThat(miss.join()).isEqualTo("v1");
-        assertThat(fixture.cache.size()).isEqualTo(1);
+        assertThat(fixture.cache.getSize()).isEqualTo(1);
 
         AsyncCommand<String, String, String> hit = get();
         fixture.writer.write(hit);
@@ -67,7 +67,7 @@ class CachingCommandUnitTests {
         assertThat(hit.isDone()).isTrue();
         assertThat(hit.join()).isEqualTo("v1");
         assertThat(written).hasSize(1);
-        assertThat(fixture.cache.statistics().getHits()).isEqualTo(1);
+        assertThat(fixture.cache.getStats().getHits()).isEqualTo(1);
     }
 
     @Test
@@ -130,7 +130,7 @@ class CachingCommandUnitTests {
         receive(caching, REPLY);
 
         assertThat(miss.join()).isEqualTo("v1");
-        assertThat(fixture.cache.size()).isZero();
+        assertThat(fixture.cache.getSize()).isZero();
     }
 
     @Test
@@ -149,8 +149,8 @@ class CachingCommandUnitTests {
         prefix.complete();
         receive(caching, REPLY);
 
-        assertThat(fixture.cache.size()).isEqualTo(1);
-        assertThat(fixture.cache.statistics().getRefusedPrefixes()).isZero();
+        assertThat(fixture.cache.getSize()).isEqualTo(1);
+        assertThat(fixture.cache.getStats().getRefusedPrefixes()).isZero();
     }
 
     @Test
@@ -166,8 +166,8 @@ class CachingCommandUnitTests {
 
         receive(caching, REPLY);
 
-        assertThat(fixture.cache.size()).isZero();
-        assertThat(fixture.cache.statistics().getMisses()).isZero();
+        assertThat(fixture.cache.getSize()).isZero();
+        assertThat(fixture.cache.getStats().getMisses()).isZero();
     }
 
     @Test
@@ -185,8 +185,8 @@ class CachingCommandUnitTests {
 
         // the application still gets its reply
         assertThat(miss.join()).isEqualTo("v1");
-        assertThat(fixture.cache.size()).isZero();
-        assertThat(fixture.cache.statistics().getRefusedPrefixes()).isEqualTo(1);
+        assertThat(fixture.cache.getSize()).isZero();
+        assertThat(fixture.cache.getStats().getRefusedPrefixes()).isEqualTo(1);
     }
 
     @Test
@@ -205,7 +205,7 @@ class CachingCommandUnitTests {
         caching.complete();
 
         assertThat(miss.isCompletedExceptionally()).isTrue();
-        assertThat(fixture.cache.size()).isZero();
+        assertThat(fixture.cache.getSize()).isZero();
     }
 
     @Test
@@ -222,7 +222,7 @@ class CachingCommandUnitTests {
 
         receive(caching, REPLY);
 
-        assertThat(fixture.cache.size()).isZero();
+        assertThat(fixture.cache.getSize()).isZero();
     }
 
     @Test
@@ -265,7 +265,7 @@ class CachingCommandUnitTests {
         caching.complete();
 
         assertThat(miss.join()).isEqualTo("v1");
-        assertThat(fixture.cache.size()).isZero();
+        assertThat(fixture.cache.getSize()).isZero();
 
         AsyncCommand<String, String, String> next = get();
         fixture.writer.write(next);
@@ -305,7 +305,7 @@ class CachingCommandUnitTests {
      */
     private class Fixture {
 
-        final CacheStoreImpl<String, String> cache;
+        final Cache<String> cache;
 
         final CachingChannelWriter writer;
 
@@ -314,8 +314,10 @@ class CachingCommandUnitTests {
             ClientSideCachingOptions options = ClientSideCachingOptions.builder().enabled(true).mode(mode).intent(intent)
                     .build();
 
-            this.cache = CacheStoreImpl.create(options, StringCodec.UTF8);
-            this.writer = new CachingChannelWriter(new RecordingWriter(), cache, options);
+            AbstractCache<String> created = options.getCacheFactory().create(options, StringCodec.UTF8);
+
+            this.writer = new CachingChannelWriter(new RecordingWriter(), created, options);
+            this.cache = created;
         }
 
         CachingCommand<?, ?, ?> writeMiss(RedisCommand<String, String, String> command) {
