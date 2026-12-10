@@ -6,61 +6,40 @@
  */
 package io.lettuce.core.csc;
 
-import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.List;
-
 /**
- * One slot of a {@link ClientSideCache}. It starts as a placeholder that remembers which reads reserved it and becomes an entry
- * once it holds one raw reply. Accessed only under the lock of the owning store.
+ * An entry of a {@link Cache}: the reply stored for one request. A cache returns an entry from {@link Cache#get(CacheKey)},
+ * {@link Cache#set(CacheKey, byte[])} and {@link Cache#delete(CacheKey)}.
+ * <p>
+ * An entry does not have to hold the reply itself. It may ask its cache whenever it is asked, so what it returns can change
+ * while the caller holds it: an entry that was valid is no longer valid once the cache dropped the reply.
+ * <p>
+ * An implementation must be thread-safe. No method may block or throw.
+ *
+ * @since 8.0
+ * @see Cache
  */
-class CacheEntry {
-
-    final CacheKey key;
-
-    final List<ByteBuffer> redisKeys;
-
-    private final List<Long> reservations = new ArrayList<>(1);
-
-    private byte[] reply;
-
-    CacheEntry(CacheKey key, List<ByteBuffer> redisKeys) {
-        this.key = key;
-        this.redisKeys = redisKeys;
-    }
+public interface CacheEntry {
 
     /**
-     * @return {@code true} while no reply is stored.
+     * Return the key of the request this entry belongs to.
+     *
+     * @return the request key, never {@code null}.
      */
-    boolean isPlaceholder() {
-        return reply == null;
-    }
+    CacheKey getKey();
 
     /**
-     * @return the stored raw reply, {@code null} while this is a placeholder.
+     * Return the reply of the request.
+     *
+     * @return the raw reply bytes exactly as they were handed to {@link Cache#set(CacheKey, byte[])}, or {@code null} if this
+     *         entry is not valid. The array must not be changed.
      */
-    byte[] getReply() {
-        return reply;
-    }
-
-    void reserve(long reservation) {
-        reservations.add(reservation);
-    }
+    byte[] getReply();
 
     /**
-     * @return {@code true} if {@code reservation} was registered with this placeholder.
+     * Check whether the cache holds a reply for the request of this entry.
+     *
+     * @return {@code true} if a reply is stored for the request.
      */
-    boolean release(long reservation) {
-        return reservations.remove(Long.valueOf(reservation));
-    }
-
-    boolean hasReservations() {
-        return !reservations.isEmpty();
-    }
-
-    void store(byte[] reply) {
-        this.reply = reply;
-        this.reservations.clear();
-    }
+    boolean isValid();
 
 }

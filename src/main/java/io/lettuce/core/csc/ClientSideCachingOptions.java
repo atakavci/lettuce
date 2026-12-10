@@ -6,7 +6,7 @@
  */
 package io.lettuce.core.csc;
 
-import java.util.function.Supplier;
+import java.util.function.Function;
 
 import io.lettuce.core.internal.LettuceAssert;
 import io.lettuce.core.metadata.CommandMetadataSource;
@@ -35,7 +35,9 @@ public class ClientSideCachingOptions {
 
     private final int maxEntries;
 
-    private final Supplier<EvictionPolicy> evictionPolicy;
+    private final Function<Cache<?>, EvictionPolicy> evictionPolicySupplier;
+
+    private final CacheFactory cacheFactory;
 
     private final CommandMetadataSource commandMetadata;
 
@@ -46,7 +48,8 @@ public class ClientSideCachingOptions {
         this.mode = builder.mode;
         this.intent = builder.intent;
         this.maxEntries = builder.maxEntries;
-        this.evictionPolicy = builder.evictionPolicy;
+        this.evictionPolicySupplier = builder.evictionPolicySupplier;
+        this.cacheFactory = builder.cacheFactory;
         this.commandMetadata = builder.commandMetadata;
         this.eligibility = builder.eligibility;
     }
@@ -98,10 +101,17 @@ public class ClientSideCachingOptions {
     }
 
     /**
-     * @return the supplier creating one {@link EvictionPolicy} per store.
+     * @return the function creating the {@link EvictionPolicy} of a cache.
      */
-    public Supplier<EvictionPolicy> getEvictionPolicy() {
-        return evictionPolicy;
+    public Function<Cache<?>, EvictionPolicy> getEvictionPolicySupplier() {
+        return evictionPolicySupplier;
+    }
+
+    /**
+     * @return the factory creating the cache of a connection.
+     */
+    public CacheFactory getCacheFactory() {
+        return cacheFactory;
     }
 
     /**
@@ -131,7 +141,9 @@ public class ClientSideCachingOptions {
 
         private int maxEntries = DEFAULT_MAX_ENTRIES;
 
-        private Supplier<EvictionPolicy> evictionPolicy = EvictionPolicy.lru();
+        private Function<Cache<?>, EvictionPolicy> evictionPolicySupplier = EvictionPolicy.lru();
+
+        private CacheFactory cacheFactory = CacheFactory.builtin();
 
         private CommandMetadataSource commandMetadata = CommandMetadataSource.nameOnly();
 
@@ -176,7 +188,7 @@ public class ClientSideCachingOptions {
         }
 
         /**
-         * Set the maximum number of stored replies.
+         * Set the maximum number of stored replies. The {@link EvictionPolicy} reads it from its cache and enforces it.
          *
          * @param maxEntries the limit, must be greater than zero.
          * @return {@code this}
@@ -189,15 +201,39 @@ public class ClientSideCachingOptions {
         }
 
         /**
-         * Set the eviction policy. Defaults to {@link EvictionPolicy#lru()}.
+         * Set the eviction policy, which decides when an entry is evicted and which one. Defaults to
+         * {@link EvictionPolicy#lru()}.
          *
-         * @param evictionPolicy the supplier creating one policy per store, must not be {@code null}.
+         * <p>
+         * The function is called once per cache, with the new and still empty cache, and returns the policy of that cache. The
+         * policy may keep the cache, for example to read {@link Cache#getMaxSize()}; the function itself must not call it.
+         *
+         * @param evictionPolicySupplier the function creating the policy of a cache, must not be {@code null}.
          * @return {@code this}
          */
-        public Builder evictionPolicy(Supplier<EvictionPolicy> evictionPolicy) {
+        public Builder evictionPolicySupplier(Function<Cache<?>, EvictionPolicy> evictionPolicySupplier) {
 
-            LettuceAssert.notNull(evictionPolicy, "EvictionPolicy supplier must not be null");
-            this.evictionPolicy = evictionPolicy;
+            LettuceAssert.notNull(evictionPolicySupplier, "EvictionPolicy function must not be null");
+            this.evictionPolicySupplier = evictionPolicySupplier;
+            return this;
+        }
+
+        /**
+         * Set the factory that creates the cache of a connection. Defaults to {@link CacheFactory#builtin()}, which creates the
+         * built-in cache.
+         *
+         * <p>
+         * The factory is called once per connection. Use {@link CacheFactory#builtin(java.util.function.Supplier)} to keep the
+         * built-in cache and replace only its {@link CacheStorage}. A cache of the application decides whether it applies
+         * {@link #maxEntries(int)} and {@link #evictionPolicySupplier(Function)}; the built-in cache applies both.
+         *
+         * @param cacheFactory the factory, must not be {@code null}.
+         * @return {@code this}
+         */
+        public Builder cacheFactory(CacheFactory cacheFactory) {
+
+            LettuceAssert.notNull(cacheFactory, "CacheFactory must not be null");
+            this.cacheFactory = cacheFactory;
             return this;
         }
 

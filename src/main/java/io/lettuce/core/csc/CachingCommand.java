@@ -44,7 +44,7 @@ class CachingCommand<K, V, T> extends CommandWrapper<K, V, T> implements WireAwa
 
     private final CachingDecision decision;
 
-    private final CacheStore<?, ?> cache;
+    private final AbstractCache<?> cache;
 
     private final CacheKey cacheKey;
 
@@ -60,18 +60,18 @@ class CachingCommand<K, V, T> extends CommandWrapper<K, V, T> implements WireAwa
      *
      * @param command the command to wrap, must not be {@code null}.
      * @param decision the decision taken at dispatch, must not be {@code null}.
-     * @param cache the store to fill, must not be {@code null}.
+     * @param cache the cache to fill, must not be {@code null}.
      * @param cacheKey the key of the request, {@code null} if the read reserved no placeholder.
      * @param placeholder the identifier of the placeholder this read reserved; ignored if {@code cacheKey} is {@code null}.
      */
     @SuppressWarnings("unchecked")
-    public CachingCommand(RedisCommand<K, V, T> command, CachingDecision decision, CacheStore<?, ?> cache, CacheKey cacheKey,
+    public CachingCommand(RedisCommand<K, V, T> command, CachingDecision decision, AbstractCache<?> cache, CacheKey cacheKey,
             long placeholder) {
 
         super(command);
 
         LettuceAssert.notNull(decision, "CachingDecision must not be null");
-        LettuceAssert.notNull(cache, "CacheStore must not be null");
+        LettuceAssert.notNull(cache, "Cache must not be null");
 
         this.decision = decision;
         this.cache = cache;

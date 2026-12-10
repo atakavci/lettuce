@@ -55,7 +55,7 @@ public class CachingChannelWriter implements RedisChannelWriter, Delegating<Redi
 
     private final RedisChannelWriter delegate;
 
-    private final CacheStore<?, ?> cache;
+    private final AbstractCache<?> cache;
 
     private final CachingMode mode;
 
@@ -77,13 +77,13 @@ public class CachingChannelWriter implements RedisChannelWriter, Delegating<Redi
      * Create a new caching writer.
      *
      * @param delegate the writer to wrap, must not be {@code null}.
-     * @param cache the store of the owning connection, must not be {@code null}.
+     * @param cache the cache of the owning connection, must not be {@code null}.
      * @param options the caching options, must not be {@code null}.
      */
-    public CachingChannelWriter(RedisChannelWriter delegate, CacheStore<?, ?> cache, ClientSideCachingOptions options) {
+    public CachingChannelWriter(RedisChannelWriter delegate, AbstractCache<?> cache, ClientSideCachingOptions options) {
 
         LettuceAssert.notNull(delegate, "RedisChannelWriter must not be null");
-        LettuceAssert.notNull(cache, "CacheStore must not be null");
+        LettuceAssert.notNull(cache, "Cache must not be null");
         LettuceAssert.notNull(options, "ClientSideCachingOptions must not be null");
 
         this.delegate = delegate;
@@ -154,14 +154,16 @@ public class CachingChannelWriter implements RedisChannelWriter, Delegating<Redi
         }
 
         CacheKey cacheKey = CacheKey.create(type, args, currentDatabase());
-        byte[] reply = cache.lookup(cacheKey);
+        CacheEntry entry = cache.get(cacheKey);
+        // null as well if the entry was dropped since the lookup
+        byte[] reply = entry == null ? null : entry.getReply();
 
         if (reply != null) {
             replay(command, cacheKey, reply);
             return command;
         }
 
-        long placeholder = cache.reserve(cacheKey, CommandArgsAccessor.encodeKeys(args));
+        long placeholder = cache.reserve(cacheKey);
 
         try {
             return delegate.write(new CachingCommand<>(command, decision, cache, cacheKey, placeholder));
@@ -268,11 +270,11 @@ public class CachingChannelWriter implements RedisChannelWriter, Delegating<Redi
             if (stateMachine.decode(buffer, command.getOutput(), command::completeExceptionally) && !buffer.isReadable()) {
                 command.complete();
             } else {
-                cache.evict(cacheKey);
+                cache.delete(cacheKey);
                 command.completeExceptionally(new RedisException("Cannot replay the cached reply for " + cacheKey));
             }
         } catch (RuntimeException e) {
-            cache.evict(cacheKey);
+            cache.delete(cacheKey);
             command.completeExceptionally(e);
         } finally {
             buffer.release();

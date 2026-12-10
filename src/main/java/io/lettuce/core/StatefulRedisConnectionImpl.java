@@ -41,8 +41,7 @@ import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.cluster.api.sync.RedisClusterCommands;
 import io.lettuce.core.codec.RedisCodec;
 import io.lettuce.core.codec.StringCodec;
-import io.lettuce.core.csc.CacheStore;
-import io.lettuce.core.csc.ClientSideCache;
+import io.lettuce.core.csc.Cache;
 import io.lettuce.core.json.JsonParser;
 import io.lettuce.core.output.MultiOutput;
 import io.lettuce.core.output.StatusOutput;
@@ -76,7 +75,7 @@ public class StatefulRedisConnectionImpl<K, V> extends RedisChannelHandler<K, V>
 
     private RedisAuthenticationHandler<K, V> authHandler = RedisAuthenticationHandler.createDefaultAuthenticationHandler();
 
-    private volatile ClientSideCache<K, V> clientSideCache;
+    private volatile Cache<K> clientSideCache;
 
     /**
      * Initialize a new connection.
@@ -177,30 +176,30 @@ public class StatefulRedisConnectionImpl<K, V> extends RedisChannelHandler<K, V>
     }
 
     @Override
-    public ClientSideCache<K, V> getClientSideCache() {
+    public Cache<K> getClientSideCache() {
         return clientSideCache;
     }
 
     /**
-     * Hand this connection the client-side cache it owns or shares. The connection listens for {@code invalidate} pushes on
-     * behalf of the cache and flushes it when the connection is lost. Internal use; called once, before the connection is used.
+     * Hand this connection the client-side cache it owns or shares. The connection applies {@code invalidate} pushes to the
+     * cache and flushes it when the connection is lost. Internal use; called once, before the connection is used.
      *
-     * @param store the cache, must not be {@code null}.
+     * @param cache the cache, must not be {@code null}.
      * @since 8.0
      */
-    public void setCacheStore(CacheStore<K, V> store) {
+    public void setCache(Cache<K> cache) {
 
-        LettuceAssert.notNull(store, "CacheStore must not be null");
-        LettuceAssert.assertState(this.clientSideCache == null, "CacheStore is already set");
+        LettuceAssert.notNull(cache, "Cache must not be null");
+        LettuceAssert.assertState(this.clientSideCache == null, "Cache is already set");
 
-        this.clientSideCache = store;
-        this.pushHandler.addListener(message -> onInvalidationPush(store, message));
+        this.clientSideCache = cache;
+        this.pushHandler.addListener(message -> onInvalidationPush(cache, message));
     }
 
     /**
-     * Apply an {@code invalidate} push to the cache: evict by each Redis key, or flush if the push names no keys.
+     * Apply an {@code invalidate} push to the cache: delete by each Redis key, or flush if the push names no keys.
      */
-    private static void onInvalidationPush(CacheStore<?, ?> cache, PushMessage message) {
+    private static void onInvalidationPush(Cache<?> cache, PushMessage message) {
 
         if (!"invalidate".equals(message.getType())) {
             return;
@@ -218,7 +217,7 @@ public class StatefulRedisConnectionImpl<K, V> extends RedisChannelHandler<K, V>
         if (keys instanceof Collection) {
             for (Object key : (Collection<?>) keys) {
                 if (key instanceof ByteBuffer) {
-                    cache.evictByEncodedRedisKey((ByteBuffer) key);
+                    cache.deleteByEncodedRedisKey((ByteBuffer) key);
                 }
             }
         }
@@ -397,7 +396,7 @@ public class StatefulRedisConnectionImpl<K, V> extends RedisChannelHandler<K, V>
     @Override
     public void deactivated() {
 
-        ClientSideCache<K, V> cache = this.clientSideCache;
+        Cache<K> cache = this.clientSideCache;
         if (cache != null) {
             // the tracking stream that validated the entries ended with the physical connection
             cache.flush();
