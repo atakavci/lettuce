@@ -7,7 +7,7 @@
 package io.lettuce.core.csc;
 
 /**
- * The {@link CacheEntry} of an {@link AbstractCache}: what the cache knows of one request. It holds no reply: it asks the
+ * The {@link CacheEntry} of the built-in cache: what the cache knows of one request. It holds no reply: it asks the
  * {@link CacheStorage} of its cache each time it is asked. While the request is being read and no reply is stored yet, the
  * entry is not valid.
  * <p>
@@ -15,9 +15,7 @@ package io.lettuce.core.csc;
  *
  * @since 8.0
  */
-final class CacheEntryImpl implements CacheEntry {
-
-    private final CacheKey key;
+final class CacheEntryImpl extends AbstractCache.Entry {
 
     private final CacheStorage storage;
 
@@ -28,28 +26,30 @@ final class CacheEntryImpl implements CacheEntry {
      * @param storage the storage of the cache this entry belongs to.
      */
     CacheEntryImpl(CacheKey key, CacheStorage storage) {
-        this.key = key;
+
+        super(key);
+
         this.storage = storage;
     }
 
     @Override
-    public CacheKey getKey() {
-        return key;
-    }
-
-    @Override
     public byte[] getReply() {
-        return storage.get(key);
+        return storage.get(getKey());
     }
 
     @Override
-    public boolean isValid() {
-        return storage.get(key) != null;
+    protected void store(byte[] reply) {
+        storage.put(getKey(), reply);
+    }
+
+    @Override
+    protected void remove() {
+        storage.remove(getKey());
     }
 
     @Override
     public String toString() {
-        return "CacheEntry [key=" + key + "]";
+        return "CacheEntry [key=" + getKey() + "]";
     }
 
 }

@@ -13,9 +13,9 @@ package io.lettuce.core.csc;
  * The cache that uses a storage keeps everything else: the index by Redis key, the counters and the calls to the
  * {@link EvictionPolicy}.
  * <p>
- * One storage belongs to one cache. The cache calls every method while it holds its lock. A {@link CacheEntry} of the cache
- * calls {@link #get(CacheKey)} without that lock, so {@code get} must be safe to call while another thread calls any method. A
- * storage must be fast, must not block and must not call the cache.
+ * One storage belongs to one cache. A storage must be thread-safe: the cache calls {@link #put(CacheKey, byte[])} and
+ * {@link #remove(CacheKey)} while it holds its lock, but it calls the other methods without that lock as well, and so does a
+ * {@link CacheEntry} of the cache. A storage must be fast, must not block and must not call the cache.
  * <p>
  * A storage should keep a reply until it is told to remove it; the eviction policy decides when an entry leaves the cache. If a
  * storage drops a reply on its own, the cache treats the next lookup of that request as a miss.
@@ -49,7 +49,7 @@ public interface CacheStorage {
     boolean remove(CacheKey key);
 
     /**
-     * Remove every reply.
+     * Remove every reply: the cache was flushed.
      */
     void clear();
 

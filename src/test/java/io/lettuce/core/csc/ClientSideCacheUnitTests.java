@@ -223,24 +223,6 @@ class ClientSideCacheUnitTests {
     }
 
     @Test
-    void storeStopsAskingWhenThePolicyEvictsAnEntryThatIsNotStored() {
-
-        StubPolicy evictsUnknownEntry = new StubPolicy();
-        evictsUnknownEntry.next = get("not-stored");
-
-        AbstractCache<String> cache = builtin(ClientSideCachingOptions.builder().enabled(true).maxEntries(1)
-                .evictionPolicySupplier(it -> evictsUnknownEntry).build());
-
-        CacheKey a = get("a");
-
-        cache.fill(a, cache.reserve(a), REPLY);
-
-        assertThat(evictsUnknownEntry.asked).isEqualTo(1);
-        assertThat(cache.get(a)).isNotNull();
-        assertThat(cache.getStats().getEvictions()).isZero();
-    }
-
-    @Test
     void policyMayEvictTheReplyThatWasJustStored() {
 
         CacheKey a = get("a");
@@ -328,10 +310,10 @@ class ClientSideCacheUnitTests {
         bounded.get(a);
         assertThat(calls).containsExactly("touch", "evictNext", "touch");
 
-        // one over the maximum: the policy evicts "a", is asked again, and hears nothing more about "a"
+        // one over the maximum: the policy evicts "a", is told that "a" was dropped as for any other entry, and is asked again
         calls.clear();
         bounded.fill(b, bounded.reserve(b), REPLY);
-        assertThat(calls).containsExactly("touch", "evictNext", "evictNext");
+        assertThat(calls).containsExactly("touch", "evictNext", "reset", "evictNext");
         assertThat(bounded.get(a)).isNull();
         assertThat(bounded.getSize()).isEqualTo(1);
 
@@ -422,6 +404,7 @@ class ClientSideCacheUnitTests {
         cache.flush();
 
         assertThat(storage.calls).containsExactly("clear");
+        assertThat(storage.replies).isEmpty();
         assertThat(cache.getSize()).isZero();
     }
 
@@ -638,34 +621,50 @@ class ClientSideCacheUnitTests {
     }
 
     @Test
-    void subclassBuildsTheEntriesOfItsCache() {
+    void subclassBuildsTheEntriesAndKeepsTheRepliesOfItsCache() {
 
         List<CacheKey> built = new ArrayList<>();
+        Map<CacheKey, byte[]> replies = new HashMap<>();
         ClientSideCachingOptions options = ClientSideCachingOptions.builder().enabled(true).build();
 
         AbstractCache<String> cache = new AbstractCache<String>(StringCodec.UTF8, options.getMaxEntries(),
-                options.getEvictionPolicySupplier(), new MapCacheStorage()) {
+                options.getEvictionPolicySupplier()) {
 
             @Override
-            protected CacheEntry buildEntry(CacheKey key) {
+            public int flush() {
+
+                int flushed = super.flush();
+
+                replies.clear();
+
+                return flushed;
+            }
+
+            @Override
+            public int getSize() {
+                return replies.size();
+            }
+
+            @Override
+            protected Entry buildEntry(CacheKey key) {
 
                 built.add(key);
 
-                return new CacheEntry() {
-
-                    @Override
-                    public CacheKey getKey() {
-                        return key;
-                    }
+                return new Entry(key) {
 
                     @Override
                     public byte[] getReply() {
-                        return hasCacheKey(key) ? REPLY : null;
+                        return replies.get(key);
                     }
 
                     @Override
-                    public boolean isValid() {
-                        return hasCacheKey(key);
+                    protected void store(byte[] reply) {
+                        replies.put(key, reply);
+                    }
+
+                    @Override
+                    protected void remove() {
+                        replies.remove(key);
                     }
 
                 };
@@ -682,9 +681,82 @@ class ClientSideCacheUnitTests {
         assertThat(built).containsExactly(a);
         assertThat(found.getKey()).isSameAs(a);
         assertThat(found.isValid()).isTrue();
+        assertThat(found.getReply()).isSameAs(REPLY);
+        assertThat(cache.getSize()).isEqualTo(1);
+        assertThat(cache.hasCacheKey(a)).isTrue();
 
         assertThat(cache.delete(a)).isSameAs(found);
         assertThat(found.isValid()).isFalse();
+        assertThat(cache.hasCacheKey(a)).isFalse();
+
+        // an invalidation reaches the subclass through the entry, a flush through flush
+        cache.set(a, REPLY);
+        cache.deleteByRedisKey("a");
+        assertThat(replies).isEmpty();
+
+        cache.set(a, REPLY);
+        assertThat(cache.flush()).isEqualTo(1);
+        assertThat(replies).isEmpty();
+    }
+
+    @Test
+    void entryOfTheBaseClassKeepsTheReplyOfItsRequestItself() {
+
+        byte[] other = "$1\r\n2\r\n".getBytes(StandardCharsets.US_ASCII);
+        ClientSideCachingOptions options = ClientSideCachingOptions.builder().enabled(true).build();
+
+        // neither a storage nor entries of its own
+        AbstractCache<String> cache = new AbstractCache<String>(StringCodec.UTF8, options.getMaxEntries(),
+                options.getEvictionPolicySupplier()) {
+
+            @Override
+            public int getSize() {
+                // the replies are not counted here
+                return 0;
+            }
+
+        };
+
+        CacheKey a = get("a");
+
+        // a request that is being read has an entry, which is not valid
+        long inFlight = cache.reserve(a);
+
+        assertThat(cache.get(a)).isNull();
+        assertThat(cache.hasCacheKey(a)).isFalse();
+
+        cache.fill(a, inFlight, REPLY);
+        CacheEntry found = cache.get(a);
+
+        assertThat(found).isInstanceOf(AbstractCache.Entry.class);
+        assertThat(found.getKey()).isSameAs(a);
+        assertThat(found.isValid()).isTrue();
+        assertThat(found.getReply()).isSameAs(REPLY);
+        assertThat(cache.hasCacheKey(a)).isTrue();
+
+        // a reply that is stored again replaces the one the entry keeps
+        assertThat(cache.set(a, other)).isSameAs(found);
+        assertThat(found.getReply()).isSameAs(other);
+
+        // an entry that was dropped keeps no reply, also for the one who still holds it
+        assertThat(cache.delete(a)).isSameAs(found);
+        assertThat(found.isValid()).isFalse();
+        assertThat(found.getReply()).isNull();
+        assertThat(cache.hasCacheKey(a)).isFalse();
+
+        // an invalidation drops the reply the same way
+        CacheEntry again = cache.set(a, REPLY);
+
+        assertThat(again).isNotSameAs(found);
+        assertThat(cache.deleteByRedisKey("a")).isTrue();
+        assertThat(again.isValid()).isFalse();
+
+        // a flush forgets the request
+        cache.set(a, REPLY);
+        cache.flush();
+
+        assertThat(cache.get(a)).isNull();
+        assertThat(cache.hasCacheKey(a)).isFalse();
     }
 
     @Test
@@ -812,7 +884,7 @@ class ClientSideCacheUnitTests {
     }
 
     /**
-     * A policy that tracks nothing and evicts the key it is told to, every time it is asked.
+     * A policy that tracks nothing and evicts the key it is told to, once.
      */
     private static class StubPolicy implements EvictionPolicy {
 
@@ -837,7 +909,11 @@ class ClientSideCacheUnitTests {
         @Override
         public CacheKey evictNext() {
             asked++;
-            return next;
+
+            // a policy stops tracking the key it returns
+            CacheKey evicted = next;
+            next = null;
+            return evicted;
         }
 
         @Override

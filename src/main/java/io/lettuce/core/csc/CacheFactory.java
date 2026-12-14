@@ -17,8 +17,10 @@ import io.lettuce.core.internal.LettuceAssert;
  * <p>
  * An application can change the cache at two levels:
  * <ul>
- * <li>Replace only where the built-in cache keeps its replies, with {@link #builtin(Supplier)} and a {@link CacheStorage}.</li>
- * <li>Replace the cache, with a factory of its own that returns a subclass of {@link AbstractCache}.</li>
+ * <li>Replace only where the built-in cache keeps its replies, with {@link #builtin(Supplier)} and a {@link CacheStorage}. A
+ * factory of its own can call {@link #builtin(Supplier)} to hand the built-in cache a storage it created.</li>
+ * <li>Replace the cache, with a factory of its own that returns a subclass of {@link AbstractCache}. Such a cache keeps its
+ * replies itself.</li>
  * </ul>
  *
  * @since 8.0

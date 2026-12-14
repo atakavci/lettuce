@@ -53,8 +53,8 @@ public interface EvictionPolicy {
 
     /**
      * Evict the next entry that is due: stop tracking it and return its key. The cache calls this method after every stored
-     * reply, repeatedly, until it returns {@code null}, and drops the entry of each returned key. It does not call
-     * {@link #reset(CacheKey)} for a returned key.
+     * reply, repeatedly, until it returns {@code null}, and drops the entry of each returned key. It calls
+     * {@link #reset(CacheKey)} for a returned key as for any other entry it drops; the policy no longer tracks the key then.
      *
      * @return the key of the evicted entry, or {@code null} if no entry is due.
      */
@@ -85,7 +85,7 @@ public interface EvictionPolicy {
     }
 
     /**
-     * Stop tracking an entry that left the cache for another reason than {@link #evictNext()}, for example an invalidation.
+     * Stop tracking an entry that left the cache, for example by an invalidation or an eviction.
      *
      * @param key the entry key.
      * @return {@code true} if the policy tracked the entry.

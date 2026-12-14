@@ -18,17 +18,29 @@ import io.lettuce.core.codec.RedisCodec;
 import io.lettuce.core.internal.LettuceAssert;
 
 /**
- * Base class of every {@link Cache} the client works with. It keeps one {@link CacheEntry} for each request it knows, indexes
- * the entries by the Redis keys their requests name, counts into its {@link CacheStatistics} and calls the
- * {@link EvictionPolicy}. The raw replies themselves are kept in a {@link CacheStorage}.
+ * Base class of every {@link Cache} the client works with. It keeps one {@link Entry} for each request it knows, indexes the
+ * entries by the Redis keys their requests name, counts into its {@link CacheStatistics} and calls the {@link EvictionPolicy}.
+ * It does not know where the replies are kept: that is up to the entries. An {@link Entry} keeps the reply of its request
+ * itself, and a subclass of it can keep the reply anywhere else.
  * <p>
  * An application that wants a cache of its own extends this class and returns it from its {@link CacheFactory}. A subclass
- * builds the entries of the cache in {@link #buildEntry(CacheKey)}. It can override every method of {@link Cache}. An override
- * of a method that drops replies ({@code delete}, {@code deleteByRedisKey}, {@code deleteByEncodedRedisKey}, {@link #flush()})
- * must call the method it overrides: the client relies on it to forget the reads that are in flight for the requests concerned.
+ * <ul>
+ * <li>counts the replies it keeps in {@link #getSize()},</li>
+ * <li>can build entries of its own in {@link #buildEntry(CacheKey)}, and</li>
+ * <li>drops every reply in an override of {@link #flush()} if its entries keep their replies elsewhere.</li>
+ * </ul>
+ * This class learns whether a reply is kept for a request from {@link CacheEntry#isValid()} only.
  * <p>
- * This class is thread-safe. One lock guards the entries, the index and the calls to the storage and to the policy, except for
- * the lookups of the entries this cache hands out.
+ * A single reply that leaves the cache passes {@link #delete(CacheKey)}: this class calls it for each request an invalidation
+ * or an eviction drops. All replies leave at once in {@link #flush()}, which does not call {@code delete}. A subclass can
+ * override every method of {@link Cache}. An override of a method that drops replies ({@code delete}, {@code deleteByRedisKey},
+ * {@code deleteByEncodedRedisKey}, {@link #flush()}) must call the method it overrides: the client relies on it to forget the
+ * reads that are in flight for the requests concerned.
+ * <p>
+ * This class is thread-safe. One lock guards the entries, the index and the calls to the policy, to
+ * {@link #buildEntry(CacheKey)}, to {@link Entry#store(byte[])} and to {@link Entry#remove()}. The lock is not available to a
+ * subclass: what an override does before or after it calls the method it overrides runs under the lock only if this class made
+ * the call.
  *
  * @param <K> Key type.
  * @since 8.0
@@ -39,7 +51,7 @@ public abstract class AbstractCache<K> implements Cache<K> {
     private final Object lock = new Object();
 
     // every request this cache knows: the ones a reply is stored for and the ones that are being read. Guarded by lock.
-    private final Map<CacheKey, CacheEntry> entries = new HashMap<>();
+    private final Map<CacheKey, Entry> entries = new HashMap<>();
 
     // guarded by lock
     private final Map<ByteBuffer, Set<CacheKey>> redisKeyIndex = new HashMap<>();
@@ -49,8 +61,6 @@ public abstract class AbstractCache<K> implements Cache<K> {
     private final RedisCodec<K, ?> codec;
 
     private final int maxSize;
-
-    private final CacheStorage storage;
 
     private final EvictionPolicy evictionPolicy;
 
@@ -65,18 +75,14 @@ public abstract class AbstractCache<K> implements Cache<K> {
      * @param maxSize the maximum number of stored replies; the eviction policy reads it from this cache and enforces it.
      * @param evictionPolicySupplier the function creating the eviction policy of this cache, must not be {@code null}. It is
      *        called with this cache, which it may keep but must not call.
-     * @param storage where this cache keeps its replies, must not be {@code null}.
      */
-    protected AbstractCache(RedisCodec<K, ?> codec, int maxSize, Function<Cache<?>, EvictionPolicy> evictionPolicySupplier,
-            CacheStorage storage) {
+    protected AbstractCache(RedisCodec<K, ?> codec, int maxSize, Function<Cache<?>, EvictionPolicy> evictionPolicySupplier) {
 
         LettuceAssert.notNull(codec, "RedisCodec must not be null");
         LettuceAssert.notNull(evictionPolicySupplier, "EvictionPolicy function must not be null");
-        LettuceAssert.notNull(storage, "CacheStorage must not be null");
 
         this.codec = codec;
         this.maxSize = maxSize;
-        this.storage = storage;
         this.evictionPolicy = evictionPolicySupplier.apply(this);
 
         LettuceAssert.notNull(this.evictionPolicy, "EvictionPolicy must not be null");
@@ -89,12 +95,12 @@ public abstract class AbstractCache<K> implements Cache<K> {
 
         synchronized (lock) {
 
-            CacheEntry entry = entries.get(key);
+            Entry entry = entries.get(key);
 
             if (entry == null || !entry.isValid()) {
 
                 if (entry != null && !entry.getKey().isReserved()) {
-                    // the storage dropped the reply on its own
+                    // the reply left without this cache dropping it
                     forget(key);
                     evictionPolicy.reset(key);
                 }
@@ -117,9 +123,9 @@ public abstract class AbstractCache<K> implements Cache<K> {
 
         synchronized (lock) {
 
-            CacheEntry entry = entry(key);
+            Entry entry = entry(key);
 
-            storage.put(key, reply);
+            entry.store(reply);
             evictionPolicy.touch(key);
             evictDue();
 
@@ -134,10 +140,20 @@ public abstract class AbstractCache<K> implements Cache<K> {
         LettuceAssert.notNull(key, "CacheKey must not be null");
 
         synchronized (lock) {
-            return storage.get(key) != null;
+
+            CacheEntry entry = entries.get(key);
+
+            return entry != null && entry.isValid();
         }
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * A single reply that leaves this cache passes this method: an invalidation and an eviction call it for each request they
+     * drop, while this cache holds its lock. It has the entry drop the reply through {@link Entry#remove()}. {@link #flush()}
+     * does not call it.
+     */
     @Override
     public CacheEntry delete(CacheKey key) {
 
@@ -145,13 +161,20 @@ public abstract class AbstractCache<K> implements Cache<K> {
 
         synchronized (lock) {
 
-            CacheEntry entry = entries.get(key);
+            Entry entry = entries.get(key);
 
-            if (!remove(key)) {
+            if (entry == null) {
                 return null;
             }
 
-            return entry != null ? entry : buildEntry(key);
+            boolean stored = entry.isValid();
+
+            // under the lock: the entry stops being valid here and now
+            entry.remove();
+            forget(key);
+            evictionPolicy.reset(key);
+
+            return stored ? entry : null;
         }
     }
 
@@ -170,7 +193,7 @@ public abstract class AbstractCache<K> implements Cache<K> {
             boolean deleted = false;
 
             for (CacheKey key : new ArrayList<>(keys)) {
-                deleted |= remove(key);
+                deleted |= delete(key) != null;
             }
 
             return deleted;
@@ -185,18 +208,24 @@ public abstract class AbstractCache<K> implements Cache<K> {
         return deleteByEncodedRedisKey(codec.encodeKey(key));
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * This class forgets every request at once. It does not call {@link #delete(CacheKey)} for them and does not call
+     * {@link Entry#remove()} for their entries. A subclass whose entries keep their replies elsewhere overrides this method to
+     * drop every reply it keeps, and calls this method first.
+     */
     @Override
     public int flush() {
 
         synchronized (lock) {
 
-            int flushed = storage.size();
+            int flushed = getSize();
 
             for (CacheEntry entry : entries.values()) {
                 entry.getKey().releaseAll();
             }
 
-            storage.clear();
             entries.clear();
             redisKeyIndex.clear();
             evictionPolicy.resetAll();
@@ -205,13 +234,14 @@ public abstract class AbstractCache<K> implements Cache<K> {
         }
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * This class does not count the replies. It calls this method with and without its lock, and so does an application, from
+     * any thread.
+     */
     @Override
-    public int getSize() {
-
-        synchronized (lock) {
-            return storage.size();
-        }
-    }
+    public abstract int getSize();
 
     @Override
     public int getMaxSize() {
@@ -229,13 +259,18 @@ public abstract class AbstractCache<K> implements Cache<K> {
     }
 
     /**
-     * Build the entry of a request. This cache calls it when it first learns of a request, either because a reply is stored for
-     * it or because it is being read, and keeps the entry for as long as it knows the request.
+     * Build the entry of a request. This cache calls it while it holds its lock when it first learns of a request, either
+     * because a reply is stored for it or because it is being read, and keeps the entry for as long as it knows the request.
+     * <p>
+     * The entry this class builds keeps the reply of its request itself. A subclass overrides this method to build entries of
+     * its own.
      *
      * @param key the request key, never {@code null}.
-     * @return the entry of the request, must not be {@code null}. Its {@link CacheEntry#getKey()} must return {@code key}.
+     * @return the entry of the request, must not be {@code null}. It must be created with {@code key}.
      */
-    protected abstract CacheEntry buildEntry(CacheKey key);
+    protected Entry buildEntry(CacheKey key) {
+        return new Entry(key);
+    }
 
     /**
      * Reserve the entry of a request for a read that is about to be sent. Until its reply is stored, the entry is not valid.
@@ -267,7 +302,7 @@ public abstract class AbstractCache<K> implements Cache<K> {
 
         synchronized (lock) {
 
-            CacheEntry entry = entries.get(key);
+            Entry entry = entries.get(key);
 
             if (entry == null) {
                 return;
@@ -292,7 +327,7 @@ public abstract class AbstractCache<K> implements Cache<K> {
             set(key, reply);
 
             if (!entry.isValid()) {
-                // not kept: evicted right away, or refused by a subclass
+                // not kept: evicted right away, or refused by the entry
                 forget(key);
             }
         }
@@ -308,7 +343,7 @@ public abstract class AbstractCache<K> implements Cache<K> {
 
         synchronized (lock) {
 
-            CacheEntry entry = entries.get(key);
+            Entry entry = entries.get(key);
 
             if (entry == null) {
                 return;
@@ -333,9 +368,9 @@ public abstract class AbstractCache<K> implements Cache<K> {
      * Return the entry of a request, creating and indexing it if this cache does not know the request yet. Must be called under
      * the lock.
      */
-    private CacheEntry entry(CacheKey key) {
+    private Entry entry(CacheKey key) {
 
-        CacheEntry entry = entries.get(key);
+        Entry entry = entries.get(key);
 
         if (entry == null) {
 
@@ -361,33 +396,11 @@ public abstract class AbstractCache<K> implements Cache<K> {
 
         while ((evicted = evictionPolicy.evictNext()) != null) {
 
-            if (!storage.remove(evicted)) {
-                // not a stored entry: nothing to drop, and asking again could go on forever
-                break;
+            // an eviction only if a reply was stored: the policy may still track a request whose reply left on its own
+            if (delete(evicted) != null) {
+                statistics.eviction();
             }
-
-            // the policy stopped tracking the entry in evictNext()
-            forget(evicted);
-            statistics.eviction();
         }
-    }
-
-    /**
-     * Remove what this cache knows of a request: the reply, the entry with the reads in flight and the index records. The
-     * eviction policy is told if a reply was stored. Must be called under the lock.
-     *
-     * @return {@code true} if a reply was stored for the request.
-     */
-    private boolean remove(CacheKey key) {
-
-        boolean removed = storage.remove(key);
-        forget(key);
-
-        if (removed) {
-            evictionPolicy.reset(key);
-        }
-
-        return removed;
     }
 
     /**
@@ -395,7 +408,7 @@ public abstract class AbstractCache<K> implements Cache<K> {
      */
     private void forget(CacheKey key) {
 
-        CacheEntry removed = entries.remove(key);
+        Entry removed = entries.remove(key);
 
         if (removed == null) {
             return;
@@ -417,6 +430,77 @@ public abstract class AbstractCache<K> implements Cache<K> {
                 }
             }
         }
+    }
+
+    /**
+     * The {@link CacheEntry} of an {@link AbstractCache}: what the cache knows of one request. An entry of this class keeps the
+     * reply of its request itself. A subclass keeps the reply elsewhere by overriding {@link #getReply()},
+     * {@link #store(byte[])} and {@link #remove()}.
+     * <p>
+     * While the request is being read and no reply is stored yet, the entry is not valid.
+     * <p>
+     * The cache calls {@link #store(byte[])} and {@link #remove()} while it holds its lock. {@link #getReply()} and
+     * {@link #isValid()} are called from any thread, with and without that lock.
+     *
+     * @since 8.0
+     */
+    protected static class Entry implements CacheEntry {
+
+        private final CacheKey key;
+
+        private volatile byte[] reply;
+
+        /**
+         * Create a new entry.
+         *
+         * @param key the request key, must not be {@code null}.
+         */
+        protected Entry(CacheKey key) {
+
+            LettuceAssert.notNull(key, "CacheKey must not be null");
+
+            this.key = key;
+        }
+
+        @Override
+        public final CacheKey getKey() {
+            return key;
+        }
+
+        @Override
+        public byte[] getReply() {
+            return reply;
+        }
+
+        /**
+         * {@inheritDoc}
+         * <p>
+         * An entry of this class is valid if {@link #getReply()} returns a reply.
+         */
+        @Override
+        public boolean isValid() {
+            return getReply() != null;
+        }
+
+        /**
+         * Keep the reply of the request, replacing one already kept for it. The cache calls it from
+         * {@link AbstractCache#set(CacheKey, byte[])} while it holds its lock. Afterwards {@link #isValid()} tells the cache
+         * whether the reply was kept.
+         *
+         * @param reply the raw reply bytes, never {@code null}. The array must not be changed.
+         */
+        protected void store(byte[] reply) {
+            this.reply = reply;
+        }
+
+        /**
+         * Drop the reply kept for the request. The cache calls it from {@link AbstractCache#delete(CacheKey)} while it holds
+         * its lock, also if no reply is kept. Afterwards {@link #isValid()} must return {@code false}.
+         */
+        protected void remove() {
+            this.reply = null;
+        }
+
     }
 
 }
